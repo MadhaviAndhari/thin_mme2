@@ -1,0 +1,639 @@
+---
+title: "Chosing_Banksy_Parameters"
+output: html_document
+date: "2025-09-15"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+```{r}
+library(ggpubr)
+#library(Seurat)
+library(dplyr)
+#library(tidyr)
+library(plotly)
+library(speckle)
+library(limma)
+
+library(tidyr)
+library(ggplot2)
+library(ggpubr)
+
+```
+```{r}
+community= read.csv('/Users/madhavi/Documents/Pre-PhD/Thin_mme_KUL/xenium_data/data/banksy_communities.csv')
+seurat_cell_type=readRDS('/Users/madhavi/Documents/Pre-PhD/Thin_mme_KUL/xenium_data/data//xenium_all_samples_annotated_asier_updated.rds')
+community$cell_id <- gsub("B-054_", "B-1860054_", community$cell_id)
+community$cell_id <- gsub("B-428_", "B-1656428_", community$cell_id)
+community$cell_id <- gsub("B-825_", "B-1721825_", community$cell_id)
+community$final_celltype <- seurat_cell_type@meta.data$final_label[
+     match(community$cell_id, rownames(seurat_cell_type@meta.data))
+ ]
+
+sample_ids = c( "B-1777690__20241213__XETG00334", "B-1867686__20260122__XETG00334" , "B-1721825__20260122__XETG00334", "B-1656428__20260122__XETG00334","B-1946035__20260122__XETG00334","B-1860054__20260122__XETG00075","B-1947702__20260122__XETG00075","B-1372245__20241127__XETG00075","B-1938159__20260122__XETG00075","B-1654726__20260122__XETG00075" )
+
+community=community %>% filter(sample_id %in%sample_ids)
+```
+
+```{r}
+combinations= grep("^clust", colnames(community), value = TRUE)
+
+print(paste("Found", length(combinations), "combinations to process"))
+
+# Create directory for plots
+plot_dir <-"/Users/madhavi/Documents/Pre-PhD/Thin_mme_KUL/xenium_data/plots/banksy/parameter_selection_plots"
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# INTEGRATED PIPELINE: Community Stability + M+/M- Effect Size
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# INTEGRATED PIPELINE: Community Stability + M+/M- Effect Size
+# ══════════════════════════════════════════════════════════════════════════════
+
+library(tidyverse)
+library(ComplexHeatmap)
+library(circlize)
+library(igraph)
+library(cluster)
+
+# ── LOAD DATA ─────────────────────────────────────────────────────────────────
+df_data <-community
+
+rownames(df_data)=df_data$cell_id
+
+
+
+cluster_cols <- grep("^clust_", colnames(df_data), value = TRUE)
+
+
+
+# ── HELPERS ───────────────────────────────────────────────────────────────────
+parse_params_for_col <- function(col_name) {
+  lam   <- as.numeric(str_extract(col_name, "(?<=lam)[0-9.]+"))
+  kgeom <- as.numeric(str_extract(col_name, "(?<=kgeom)[0-9]+"))
+  paste0("\u03bb=", lam, ", k=", kgeom)
+}
+
+# ── STEP 1: PRE-COMPUTE CELL ID LISTS ────────────────────────────────────────
+build_cell_lists <- function(df, cluster_cols) {
+  lapply(setNames(cluster_cols, cluster_cols), function(col) {
+    comms <- sort(unique(na.omit(df[[col]])))
+    setNames(
+      lapply(comms, function(cm)
+        rownames(df)[!is.na(df[[col]]) & df[[col]] == cm]),
+      as.character(comms)
+    )
+  })
+}
+
+cell_lists <- build_cell_lists(df_data, cluster_cols)
+
+# ── STEP 2: MATCH COMMUNITIES ACROSS PARAMETERS (Jaccard) ────────────────────
+match_communities_across_params <- function(df, cluster_cols,
+                                            cell_lists,
+                                            similarity_threshold = 0,  ref_col ) {
+  ref_col         <-   ref_col 
+  ref_communities <- sort(unique(na.omit(df[[ref_col]])))
+
+  lapply(setNames(as.character(ref_communities), as.character(ref_communities)),
+    function(ref_comm) {
+      ref_cells <- cell_lists[[ref_col]][[ref_comm]]
+
+      rows <- list(data.frame(
+        ref_community     = ref_comm,
+        parameter         = parse_params_for_col(ref_col),
+        col_name          = ref_col,                      # keep col name for joining
+        matched_community = as.integer(ref_comm),
+        overlap           = 1.0,
+        inter=1.0,
+        n_ref_cells       = length(ref_cells),
+        n_matched_cells   = length(ref_cells),
+        stringsAsFactors  = FALSE
+      ))
+
+      for (col in cluster_cols) {
+        jaccards <- sapply(cell_lists[[col]], function(other_cells) {
+          inter <- length(intersect(ref_cells, other_cells))
+          uni   <- length(ref_cells) + length(other_cells) - inter
+          if (uni == 0) 0 else inter / uni
+        })
+        inter<- sapply(cell_lists[[col]], function(other_cells) {
+          inter <- length(intersect(ref_cells, other_cells))
+          uni   <- length(ref_cells) 
+          if (uni == 0) 0 else inter / uni
+        })
+
+        best_idx <- which.max(jaccards)
+
+        if (jaccards[best_idx] >= similarity_threshold) {
+          best_comm  <- names(jaccards)[best_idx]
+          best_cells <- cell_lists[[col]][[best_comm]]
+
+          rows[[length(rows) + 1]] <- data.frame(
+            ref_community     = ref_comm,
+            parameter         = parse_params_for_col(col),
+            col_name          = col,
+            matched_community = as.integer(best_comm),
+            overlap           = round(jaccards[best_idx], 4),
+            inter           = round(inter[best_idx], 4),
+            n_ref_cells       = length(ref_cells),
+            n_matched_cells   = length(best_cells),
+            stringsAsFactors  = FALSE
+          )
+        }
+      }
+
+      do.call(rbind, rows)
+    })
+}
+
+ref_col="clust_M1_lam0.6_k50_res1.2_kgeom15" 
+community_matches <- match_communities_across_params(df_data, cluster_cols, cell_lists,
+                                            similarity_threshold = 0,ref_col)
+
+# ── STEP 3: CALCULATE CLR-BASED EFFECT SIZES PER PARAMETER SET ───────────────
+# (your existing approach, wrapped into a function returning tidy results)
+
+calculate_propeller_effect <- function(df_community , combination) {
+  
+  df_community=df_community %>% rename('community'=combination)
+  
+  tmp_cytometry <- df_community%>% 
+  group_by(b_number, community, pair, met) %>% 
+  summarise(N = n()) %>% 
+  ungroup() %>% 
+  spread(community, N, fill = 0) %>% 
+  gather(community, N, -b_number, -pair, -met) %>% 
+  group_by(b_number) %>% 
+  mutate(M = sum(N)) %>% 
+  ungroup() %>% 
+  mutate(P = 100 * N/M) %>% 
+  dplyr::rename(patient_id = b_number) 
+
+
+
+tmp_meta <- tmp_cytometry %>% 
+  distinct(patient_id, pair, met) %>% 
+  mutate(pair = factor(pair), 
+         met = factor(met, levels = c("nmet", "met")))
+
+# Run differential abundance analysis
+
+communities <- unique(tmp_cytometry$community)
+
+
+
+df_stats <- data.frame()
+
+# Expand to per-cell rows using actual counts
+ex <- tmp_cytometry[rep(seq_len(nrow(tmp_cytometry)), tmp_cytometry$N), ]
+
+# Fit ALL communities at once
+props <- getTransformedProps(
+  clusters = ex$community,
+  sample = ex$patient_id,
+  transform = 'asin'
+)
+
+tp <- props$TransformedProps   # one row per community, one column per patient
+
+# One-row-per-patient metadata matched to tp's columns
+m <- tmp_meta[match(colnames(tp), tmp_meta$patient_id), ]
+
+design <- model.matrix(~ met + pair, data = m)
+
+rob <- nrow(tp) > 2   # now meaningfully TRUE if you have >2 communities
+fit <- eBayes(lmFit(tp, design), robust = rob, trend = FALSE)
+
+tt <- topTable(fit, coef = "metmet", number = Inf, sort.by = "none")
+
+df_stats <- tt %>%
+  tibble::rownames_to_column("community") %>%
+  mutate(FDR = p.adjust(P.Value, "BH"))
+
+# Calculate FDR
+df_stats <- df_stats %>%
+  mutate(
+    direction = ifelse(logFC > 0, "met", "nmet"),
+    stars = case_when(
+      P.Value < 0.001 ~ "***",
+      P.Value < 0.01  ~ "**",
+      P.Value < 0.05  ~ "*",
+      TRUE        ~ ""
+    ),
+    sig = P.Value < 0.05
+  ) %>%
+  arrange(community, P.Value)}
+  
+
+all_results <- list()
+
+df_community=community
+# Get cluster columns (assuming these are defined)
+cluster_cols <- grep("^clust", colnames(df_community), value = TRUE)
+
+# Loop through each cluster column
+for (combination in cluster_cols) {
+  cat("Processing:", combination, "\n")  # Progress indicator
+  a <- calculate_propeller_effect(df_community, combination)
+  all_results[[combination]] <- a  # Store in list with name
+}
+
+# Combine all results into one data frame
+final_results <- bind_rows(all_results, .id = "Parameters")
+
+# View results
+head(final_results)
+
+# ── STEP 4: JOIN STABILITY + EFFECT SIZE INTO ROBUSTNESS ─────────────────────
+calculate_robustness_integrated <- function(community_matches,
+                                            final_results,
+                                            df,
+                                            cluster_cols,
+                                            cell_lists) {
+  ref_col <- "clust_M1_lam0.6_k50_res1.2_kgeom15" 
+
+  lapply(names(community_matches), function(ref_comm_name) {
+    matches  <- community_matches[[ref_comm_name]]
+    ref_comm <- as.integer(ref_comm_name)
+
+
+    # ── CLR effect sizes: join matched community per parameter ───────────────
+    # matches has col_name so we can look up the *matched* community label
+    effects_joined <- matches %>%
+      mutate(
+        community_label = paste0("BkyXenComm", matched_community)
+      ) %>%
+      left_join(
+        final_results %>%mutate(
+        community = paste0("BkyXenComm", community)
+      ) %>%  select(Parameters, community, logFC),
+        by = c("col_name" = "Parameters", "community_label" = "community")
+      ) %>%
+      filter(!is.na(logFC))
+
+    if (nrow(effects_joined) > 0) {
+      deltas     <- effects_joined$logFC
+      pos_fx     <- sum(deltas > 0)
+      neg_fx     <- sum(deltas < 0)
+     direction          <- ifelse(pos_fx >= neg_fx, "M+_enriched", "M-_enriched")
+    } else {
+      direction          <- "unknown"
+    }
+
+    # ── Cell type enrichment (reference parameter) ───────────────────────────
+    ref_cells <- cell_lists[[ref_col]][[ref_comm_name]]
+
+    if (!is.null(ref_cells) && length(ref_cells) >= 10 &&
+        "singler_final_annotation" %in% colnames(df)) {
+      ct_table      <- table(df[ref_cells, "singler_final_annotation"])
+      dominant_ct   <- names(which.max(ct_table))
+      dominant_prop <- max(ct_table) / length(ref_cells)
+      props         <- ct_table / sum(ct_table)
+      diversity     <- -sum(props * log(props + 1e-10))
+    } else {
+      dominant_ct   <- "Unknown"; dominant_prop <- 0; diversity <- 0
+    }
+
+    data.frame(
+      community_id               = paste0("BkyXenComm", ref_comm),
+      ref_community              = ref_comm,
+      n_cells_ref                = length(ref_cells),
+      n_params_present           = nrow(matches),
+      #mean_composition_stability = round(mean_overlap, 3),
+      direction                  = direction,
+      stringsAsFactors           = FALSE
+    )
+  }) %>% do.call(rbind, .)
+}
+
+robustness_results <- calculate_robustness_integrated(
+  community_matches, final_results, df_data, cluster_cols, cell_lists
+)
+
+# ── STEP 6: VISUALIZE ─────────────────────────────────────────────────────────
+visualize_integrated <- function(community_matches, robustness_results, clr_effects) {
+
+  all_ref_comms <- names(community_matches)
+  all_params    <- unique(unlist(lapply(community_matches, \(x) x$parameter)))
+
+  # Build overlap matrix
+  overlap_matrix <- matrix(NA_real_,
+    nrow = length(all_ref_comms), ncol = length(all_params),
+    dimnames = list(paste0("BkyXenComm", all_ref_comms), all_params)
+  )
+  for (rc in all_ref_comms) {
+    for (param in community_matches[[rc]]$parameter) {
+      overlap_matrix[paste0("BkyXenComm", rc), param] <-
+        community_matches[[rc]]$overlap[community_matches[[rc]]$parameter == param][1]
+    }
+  }
+  
+  intersect_matrix <- matrix(NA_real_,
+    nrow = length(all_ref_comms), ncol = length(all_params),
+    dimnames = list(paste0("BkyXenComm", all_ref_comms), all_params)
+  )
+  for (rc in all_ref_comms) {
+    for (param in community_matches[[rc]]$parameter) {
+      intersect_matrix[paste0("BkyXenComm", rc), param] <-
+        community_matches[[rc]]$inter[community_matches[[rc]]$parameter == param][1]
+    }
+  }
+
+  # Build delta-CLR matrix (mean across matched community per param)
+  delta_matrix <- matrix(NA_real_,
+    nrow = length(all_ref_comms), ncol = length(all_params),
+    dimnames = list(paste0("BkyXenComm", all_ref_comms), all_params)
+  )
+
+  for (rc in all_ref_comms) {
+    matches <- community_matches[[rc]]
+    for (k in seq_len(nrow(matches))) {
+      param  <- matches$parameter[k]
+      col_nm <- matches$col_name[k]
+      comm_l <- paste0( matches$matched_community[k])
+      row_fx <- final_results %>%
+        filter( Parameters == col_nm, community == comm_l)
+      if (nrow(row_fx) > 0) {
+        delta_matrix[paste0("BkyXenComm", rc), param] <- row_fx$logFC[1]
+        
+      }
+    }
+  }
+
+  # Order by robustness
+  robust_order <- robustness_results %>%
+    arrange(desc(ref_community)) %>%
+    pull(community_id) %>%
+    intersect(rownames(overlap_matrix))
+param_order=c("λ=0.6, k=15","λ=0.8, k=15" , "λ=1, k=15","λ=0.6, k=30","λ=0.8, k=30", "λ=1, k=30"  ,  "λ=0.6, k=50", "λ=0.8, k=50","λ=1, k=50", "λ=0.6, k=100" , "λ=0.8, k=100", "λ=1, k=100" )
+  overlap_matrix <- overlap_matrix[robust_order, param_order, drop = FALSE]
+  delta_matrix   <- delta_matrix  [robust_order,param_order , drop = FALSE]
+intersect_matrix <- intersect_matrix[robust_order,param_order , drop = FALSE]
+
+  # Row annotation: robustness category + direction
+  ra_df <- robustness_results %>%
+    filter(community_id %in% robust_order) %>%
+    arrange(match(community_id, robust_order))
+
+  row_ha <- rowAnnotation(
+    Robustness = ra_df$robustness_category,
+    Direction  = ra_df$direction,
+    col = list(
+      Direction  = c(`M+_enriched` = "indianred", `M-_enriched` = "steelblue",
+                     unknown = "grey80")
+    )
+  )
+
+  # Heatmap 1: Jaccard overlap (stability)
+  ht1 <- Heatmap(
+    overlap_matrix,
+    name            = "Jaccard\noverlap",
+    col             = colorRamp2(c(0, 0.5, 1), c("grey", "#9ecae1", "#08519c")),
+    na_col          = "grey95",
+    cluster_rows    = FALSE,
+    cluster_columns = FALSE,
+    cell_fun        = function(j, i, x, y, w, h, fill) {
+      v <- overlap_matrix[i, j]
+      if (!is.na(v))
+        grid.text(sprintf("%.2f", v), x, y, gp = gpar(fontsize = 6.5))
+    },
+    column_title    = "Jaccard Stability",
+    row_names_gp    = gpar(fontsize = 8),
+    column_names_rot = 45,
+    column_names_gp  = gpar(fontsize = 8),
+    right_annotation = row_ha
+  )
+
+ht3 <- Heatmap(
+    intersect_matrix,
+    name            = "Intersection",
+    col             = colorRamp2(c(0, 0.5, 1), c("grey", "#9ecae1", "#08519c")),
+    na_col          = "grey95",
+    cluster_rows    = FALSE,
+    cluster_columns = FALSE,
+    cell_fun        = function(j, i, x, y, w, h, fill) {
+      v <- intersect_matrix[i, j]
+      if (!is.na(v))
+        grid.text(sprintf("%.2f", v), x, y, gp = gpar(fontsize = 6.5))
+    },
+    column_title    = "Intersection",
+    row_names_gp    = gpar(fontsize = 8),
+    column_names_rot = 45,
+    column_names_gp  = gpar(fontsize = 8),
+    right_annotation = row_ha
+  )
+# Heatmap 2: Just show community numbers
+ht2 <- Heatmap(
+  delta_matrix,
+  name            = "LogFC (propeller)",
+  col             = colorRamp2(
+    c(min(delta_matrix, na.rm = TRUE), 0, max(delta_matrix, na.rm = TRUE)),
+    c("steelblue", "white", "indianred")
+  ),
+  na_col          = "grey95",
+  cluster_rows    = FALSE,
+  cluster_columns = FALSE,
+  cell_fun        = function(j, i, x, y, w, h, fill) {
+    param_name <- colnames(delta_matrix)[j]
+    comm_name <- gsub("BkyXenComm",'',rownames(delta_matrix)[i])
+                      
+    
+    # Get community number for this parameter
+    comm_num <- NA
+    if(comm_name %in% names(community_matches)) {
+      matches <- community_matches[[comm_name]]
+      match_row <- matches[matches$parameter == param_name, ]
+      if(nrow(match_row) > 0) {
+        comm_num <- match_row$matched_community
+      }
+    }
+    
+    if (!is.na(delta_matrix[i, j]) ) {
+      # Show just the community number
+      grid.text(paste0("C", comm_num), x, y, 
+               gp = gpar(fontsize = 8, fontface = "bold"))
+  
+    } else{
+      # If no community matched, show effect size
+      grid.text("-", x, y,
+              gp = gpar(fontsize = 6))
+    }
+  },
+  column_title    = "Community Numbers Across Parameters",
+  row_names_gp    = gpar(fontsize = 8),
+  column_names_rot = 45,
+  column_names_gp  = gpar(fontsize = 8)
+)
+  draw(ht1 +ht3+ ht2,
+       column_title     = "Community Stability & M+/M\u2212 Effect Across Parameters",
+       column_title_gp  = gpar(fontsize = 13, fontface = "bold"))
+}
+
+visualize_integrated(community_matches, robustness_results, final_results)
+```
+
+
+```{r}
+# ── STEP 7: PER-PARAMETER FOREST PLOTS (your original plots) ─────────────────
+plot_dir <- "/Users/madhavi/Documents/Pre-PhD/Thin_mme_KUL/xenium_data/banksy_parameter_selection//community_analysis_plots"
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+for (col in cluster_cols) {
+  param_label <- parse_params_for_col(col)
+  res_clr <- final_results %>%
+    filter(Parameters == col) %>%
+    mutate(
+      direction = case_when(
+        logFC > 0 ~ "Higher in M+",
+        logFC < 0 ~ "Higher in M-",
+        TRUE ~ "No change"
+      ),
+      community_display = factor(community,
+        levels = community[order(logFC)])
+    )
+
+  met_cols <- c("Higher in M+" = "#E41A1C", "Higher in M-" = "#377EB8")
+
+# Create the plot
+tmp_spark <- ggplot( res_clr, aes(logFC, community, colour = direction)) +
+  geom_vline(xintercept = 0, linewidth = 0.4, colour = "grey60") +
+  geom_segment(aes(x = 0, xend = logFC, yend = community, alpha = sig), 
+               linewidth = 0.7) +
+  geom_point(aes(size = -log10(FDR), alpha = sig)) +
+  geom_text(aes(label = stars), 
+            vjust = 0.78, size = 4.2, colour = "white", 
+            show.legend = FALSE) +
+  scale_colour_manual(
+    values = met_cols, 
+    breaks = names(met_cols), 
+    labels = c('Higher in met', 'Higher in nmet'), 
+    name = NULL
+  ) +
+  scale_alpha_manual(
+    values = c(`TRUE` = 1, `FALSE` = 0.35), 
+    guide = "none"
+  ) +
+  scale_size_continuous(
+    range = c(1.6, 5), 
+    name = expression(-log[10]~FDR)
+  ) +
+  labs(
+    x = "propeller effect (arcsin-sqrt logFC)", 
+    y = NULL,
+    title = "Differential abundance, met vs non-met",
+    subtitle = "significance: * P_val<0.05   ** <0.01   *** <0.001;   faded = n.s."
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    strip.placement = "outside",
+    strip.text.y.left = element_text(angle = 0, face = "bold", hjust = 1),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.spacing.y = unit(0.35, "lines"),
+    plot.title = element_text(face = "bold", size = 12),
+    plot.title.position = "plot"
+  )
+  ggsave(
+    file.path(plot_dir, paste0("Propeller_", col, ".png")),
+    tmp_spark, width = 10, height = max(6, nrow(res_clr) * 0.3), dpi = 300
+  )
+}
+
+
+```
+
+
+```{r}
+
+df_community=community %>% dplyr::rename('community'='clust_M1_lam1_k50_res1.2_kgeom100')
+#write.csv(df_community,'/Users/madhavi/Documents/Pre-PhD/Thin_mme_KUL/xenium_data/data/banksy_communities_filtered.csv')
+cell_counts <- df_community %>%
+  group_by(community, final_celltype) %>%
+  summarise(count = n(), .groups = 'drop')
+
+# Calculate percentages within each RCN_spatial_lda
+cell_percent <- cell_counts %>%
+  group_by(community) %>%
+  mutate(percentage = (count / sum(count)) * 100) %>%
+  ungroup()
+
+# Calculate z-scores per CellType (scaled per cell type across communities)
+cell_percent_scaled <- cell_percent %>%
+  group_by(final_celltype) %>%
+  mutate(
+    mean_pct = mean(percentage),
+    sd_pct = sd(percentage),
+    z_score = ifelse(sd_pct == 0, 0, (percentage - mean_pct) / sd_pct)
+  ) %>%
+  ungroup()
+
+
+
+# Alternative: Show all combinations with complete data
+cell_percent_complete <- cell_counts %>%
+  complete(community, final_celltype, fill = list(count = 0)) %>%
+  group_by(community) %>%
+  mutate(percentage = (count / sum(count)) * 100) %>%
+  ungroup() %>%
+  group_by(final_celltype) %>%
+  mutate(
+    mean_pct = mean(percentage),
+    sd_pct = sd(percentage),
+    z_score = ifelse(sd_pct == 0, 0, (percentage - mean_pct) / sd_pct)
+  ) %>%
+  ungroup()
+
+# Clustered heatmap using pheatmap
+library(pheatmap)
+
+# Create a wide format matrix for clustering
+cell_matrix <- cell_percent_complete %>%
+  select(community, final_celltype, percentage) %>%
+  pivot_wider(names_from = community, values_from = percentage, values_fill = 0) %>%
+  column_to_rownames("final_celltype") %>%
+  as.matrix()
+
+# Create z-score matrix for better clustering
+cell_matrix_zscore <- cell_percent_complete %>%
+  select(community, final_celltype, z_score) %>%
+  pivot_wider(names_from = community, values_from = z_score, values_fill = 0) %>%
+  column_to_rownames("final_celltype") %>%
+  as.matrix()
+
+# Clustered heatmap with percentages displayed
+phet=pheatmap(
+  cell_matrix_zscore,
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  color = colorRampPalette(c("steelblue", "white", "indianred"))(100),
+  breaks = seq(-3, 3, length.out = 101),
+  main = "Cell Type Distribution lam1 kgeom100 banksy",
+  fontsize = 10,
+  border_color = "white",
+ # angle_col = 45),
+  display_numbers = matrix(sprintf("%.1f", cell_matrix), nrow = nrow(cell_matrix)),
+  number_color = "black",
+  fontsize_number = 8,
+  legend_breaks = c(-3, -1.5, 0, 1.5, 3),
+  legend_labels = c("-3", "-1.5", "0", "1.5", "3"),
+  legend = TRUE
+)
+
+# 
+pdf(file.path('/Users/madhavi/Documents/Pre-PhD/Thin_mme_KUL/xenium_data/banksy_parameter_selection/', 'community_composition_lam1_kgeom100_banksy.pdf'), width = 9, height = 7)
+print(phet)
+dev.off()
+phet 
+```
+
+
+```
+
+
+
